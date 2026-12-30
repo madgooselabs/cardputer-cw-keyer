@@ -18,17 +18,31 @@
  * The screen always shows live dits/dahs and decoded letters, and the speaker
  * plays a sidetone -- all independent of the USB output/format selected.
  *
- * On-device controls (Cardputer keyboard):
- *   m        output : HID keyboard  <->  Serial (CDC)
- *   d        send   : RAW keying     <->  decoded text
+ * On-device controls (Cardputer keyboard; shared scheme with the Zero port):
+ *   u        output : HID keyboard -> Serial (CDC) -> off
+ *   r        send   : RAW keying     <->  decoded text
  *   k        keyer  : straight -> paddle -> iambic-A -> iambic-B
  *   s        sidetone on / off
  *   [  /  ]  WPM down / up
+ *   -  /  =  sidetone pitch down / up (200-1200 Hz)
+ *   ,  /  .  sidetone volume down / up
+ *   y        serial raw signalling : 1/0 bytes <-> line (see note)
+ *   h        help screen (',' / '/' page left/right, Esc exits)
+ *
+ * All settings persist across reboots in NVS (Preferences, "cwkeyer").
+ *
+ * Serial RAW signalling (y): the portable method is ASCII '1' (key down) /
+ * '0' (key up) data bytes -- this is what the CardputerZero port speaks too.
+ * A modem-line method (RTS/DCD) would match the Zero's RTS option, but the
+ * ESP32-S3 Arduino USB-CDC API exposes no device->host line assertion (and the
+ * host DTR/RTS pins are tied to the S3's reset/boot), so "line" here falls back
+ * to the '1'/'0' bytes. The selector is kept for parity with the Zero.
  */
 
 #include <M5Cardputer.h>
 #include <USB.h>
 #include <USBHIDKeyboard.h>
+#include <Preferences.h>
 #include <string.h>
 
 // ------------------------- user config -------------------------
@@ -36,18 +50,21 @@ static const int      DIT_PIN     = 2;     // Grove G2 (Yellow) -- dit paddle / 
 static const int      DAH_PIN     = 1;     // Grove G1 (White)  -- dah paddle
 static const uint8_t  HID_KEYCODE = ' ';   // HID raw-keying output. KEY_LEFT_CTRL also common.
 static const uint32_t DEBOUNCE_US = 1500;  // straight-key contact debounce
-static const int      SIDETONE_HZ = 700;   // speaker sidetone pitch
-static const uint8_t  SPK_VOLUME  = 160;   // 0-255
+static int            toneHz      = 700;    // speaker sidetone pitch (live, 200-1200)
+static uint8_t        spkVol      = 160;    // speaker volume 0-255 (live)
 static int            wpm         = 15;     // 1 dit = 1200/wpm ms
 // ---------------------------------------------------------------
 
 USBHIDKeyboard Keyboard;
+Preferences    prefs;                       // NVS-backed settings store
 
-enum OutMode  { OUT_HID, OUT_SERIAL };
+enum OutMode  { OUT_HID, OUT_SERIAL, OUT_OFF };
 enum KeyerMode { K_STRAIGHT, K_PADDLE, K_IAMBIC_A, K_IAMBIC_B };
+enum SerKey   { SK_ASCII, SK_LINE };        // serial raw-keying signalling method
 
 static OutMode   outMode   = OUT_HID;
 static KeyerMode keyerMode = K_STRAIGHT;
+static SerKey    serKey    = SK_ASCII;      // '1'/'0' bytes (see header note)
 static bool      decode    = false;   // what's SENT over USB (display decodes regardless)
 static bool      sidetone  = true;
 
@@ -74,14 +91,18 @@ static int       outlen = 0;
 
 // --- display geometry ---
 static const int SCREEN_ROTATION = 0; // 1 = landscape; use 3 if it reads upside-down
-static const int STATUS_TXT  = 2;     // status/header text size
-static const int CONTENT_TXT = 4;     // live-element & decoded text size (was 2)
-static const int Y_STAT1 = 2;
-static const int Y_STAT2 = 20;
+static const int CONTENT_TXT = 4;     // live-element & decoded text size
+static const int Y_STAT1 = 2;         // row 1: keyer mode + WPM + key dot
+static const int Y_STAT2 = 24;        // row 2: tone + USB status (small, dim)
 static const int Y_ELEM  = 48;
 static const int Y_DEC   = 86;
 static const int Y_HINT  = 120;
 static const int ROW_H   = 8 * CONTENT_TXT + 2;   // clear height for a content row
+
+// Help overlay (paged; shown by 'h', paged with ','/'/', exit with Esc/'`').
+static bool      showHelp       = false;
+static int       helpPage       = 0;
+static const int NUM_HELP_PAGES = 2;
 
 struct MorseEntry { const char* code; char ch; };
 static const MorseEntry MORSE[] = {
@@ -110,6 +131,42 @@ static const char* keyerName() {
   }
 }
 
+static const char* outName() {
+  switch (outMode) { case OUT_HID: return "HID"; case OUT_SERIAL: return "SER"; default: return "OFF"; }
+}
+static const char* serKeyName() { return serKey == SK_ASCII ? "1/0" : "line"; }
+
+// ---------------------- settings persistence ---------------------
+// NVS-backed (Preferences namespace "cwkeyer"), so mode/WPM/tone/USB survive
+// a reboot -- parity with the CardputerZero port's config file.
+static void saveSettings() {
+  prefs.putInt ("wpm",   wpm);
+  prefs.putUChar("keyer", (uint8_t)keyerMode);
+  prefs.putUChar("out",   (uint8_t)outMode);
+  prefs.putBool ("dec",   decode);
+  prefs.putBool ("tone",  sidetone);
+  prefs.putInt ("hz",    toneHz);
+  prefs.putUChar("vol",   spkVol);
+  prefs.putUChar("ser",   (uint8_t)serKey);
+}
+
+static void loadSettings() {
+  wpm       = prefs.getInt ("wpm",   wpm);
+  keyerMode = (KeyerMode)prefs.getUChar("keyer", (uint8_t)keyerMode);
+  outMode   = (OutMode)  prefs.getUChar("out",   (uint8_t)outMode);
+  decode    = prefs.getBool("dec",   decode);
+  sidetone  = prefs.getBool("tone",  sidetone);
+  toneHz    = prefs.getInt ("hz",    toneHz);
+  spkVol    = prefs.getUChar("vol",   spkVol);
+  serKey    = (SerKey)   prefs.getUChar("ser",   (uint8_t)serKey);
+  // clamp, in case an older/garbage NVS value is read back
+  if (wpm < 5) wpm = 5; if (wpm > 40) wpm = 40;
+  if (keyerMode > K_IAMBIC_B) keyerMode = K_STRAIGHT;
+  if (outMode   > OUT_OFF)    outMode   = OUT_HID;
+  if (toneHz < 200) toneHz = 200; if (toneHz > 1200) toneHz = 1200;
+  if (serKey > SK_LINE) serKey = SK_ASCII;
+}
+
 // ----------------------------- display -----------------------------
 static void drawKeyDot(bool on) {
   M5Cardputer.Display.fillRect(216, 2, 20, 16, on ? RED : BLACK);
@@ -118,7 +175,7 @@ static void drawKeyDot(bool on) {
 static void drawElements() {
   auto &d = M5Cardputer.Display;
   d.fillRect(0, Y_ELEM, 240, ROW_H, BLACK);
-  d.setTextSize(CONTENT_TXT); d.setTextColor(YELLOW, BLACK); d.setCursor(4, Y_ELEM);
+  d.setTextSize(CONTENT_TXT); d.setTextColor(ORANGE, BLACK); d.setCursor(4, Y_ELEM);
   sym[symLen] = 0;
   d.printf("%s", sym);
 }
@@ -134,17 +191,54 @@ static void drawDecoded() {
 static void drawScreen() {
   auto &d = M5Cardputer.Display;
   d.fillScreen(BLACK);
-  d.setTextSize(STATUS_TXT);
-  d.setTextColor(GREEN, BLACK);  d.setCursor(4, Y_STAT1);
-  d.printf("%s %s t:%s", outMode == OUT_HID ? "HID" : "SER", decode ? "dec" : "raw", sidetone ? "on" : "off");
-  d.setTextColor(WHITE, BLACK);  d.setCursor(4, Y_STAT2);
-  d.printf("%s %dwpm", keyerName(), wpm);
+  // row 1: keyer mode (cyan) + WPM (grey); the red key dot sits top-right
+  d.setTextSize(2);
+  d.setTextColor(CYAN, BLACK);      d.setCursor(4, Y_STAT1);   d.print(keyerName());
+  d.setTextColor(LIGHTGREY, BLACK); d.setCursor(150, Y_STAT1); d.printf("%dwpm", wpm);
+  // row 2: tone (left) + USB target/content (right), small + dim
   d.setTextSize(1);
-  d.setTextColor(DARKGREY, BLACK); d.setCursor(4, Y_HINT);
-  d.print("m d s k:mode   [ ]:wpm");
+  d.setTextColor(DARKGREY, BLACK);  d.setCursor(4, Y_STAT2);
+  if (sidetone) d.printf("%dHz v%d", toneHz, spkVol);
+  else          d.print("muted");
+  d.setCursor(150, Y_STAT2);
+  if (outMode == OUT_OFF)                    d.print("USB off");
+  else if (outMode == OUT_SERIAL && !decode) d.printf("SER raw %s", serKeyName());
+  else                                       d.printf("%s %s", outName(), decode ? "dec" : "raw");
+  // footer
+  d.setTextColor(DARKGREY, BLACK);  d.setCursor(4, Y_HINT);    d.print("H  help");
   drawElements();
   drawDecoded();
   drawKeyDot(keyDown);
+}
+
+// Paged help overlay — same key legend as the Zero port, sized for 240x135.
+static void drawHelp() {
+  auto &d = M5Cardputer.Display;
+  d.fillScreen(BLACK);
+  d.setTextSize(2);
+  d.setTextColor(CYAN, BLACK); d.setCursor(4, 2);
+  d.printf("Help %d/%d", helpPage + 1, NUM_HELP_PAGES);
+  d.setTextSize(1);
+  int y = 34;
+  if (helpPage == 0) {
+    const char* keys[] = {"k", "[ ]", "- =", ", .", "s"};
+    const char* desc[] = {"keyer mode", "WPM down / up", "tone pitch", "tone volume", "mute tone"};
+    for (int i = 0; i < 5; i++) {
+      d.setTextColor(CYAN, BLACK);      d.setCursor(8,  y); d.print(keys[i]);
+      d.setTextColor(LIGHTGREY, BLACK); d.setCursor(70, y); d.print(desc[i]);
+      y += 16;
+    }
+  } else {
+    const char* keys[] = {"u", "r", "y"};
+    const char* desc[] = {"USB output", "decoded / raw", "serial keying"};
+    for (int i = 0; i < 3; i++) {
+      d.setTextColor(CYAN, BLACK);      d.setCursor(8,  y); d.print(keys[i]);
+      d.setTextColor(LIGHTGREY, BLACK); d.setCursor(70, y); d.print(desc[i]);
+      y += 16;
+    }
+  }
+  d.setTextColor(DARKGREY, BLACK); d.setCursor(4, Y_HINT);
+  d.print("<  >  page     esc exit");
 }
 
 static void pushChar(char c) {
@@ -155,19 +249,25 @@ static void pushChar(char c) {
 
 // ----------------------------- audio -----------------------------
 static void sideTone(bool on) {
-  if (on && sidetone) M5Cardputer.Speaker.tone(SIDETONE_HZ);
+  if (on && sidetone) M5Cardputer.Speaker.tone(toneHz);
   else                M5Cardputer.Speaker.stop();
 }
 
 // --------------------------- USB output --------------------------
 static void emitRaw(bool down) {
-  if (outMode == OUT_HID) { if (down) Keyboard.press(HID_KEYCODE); else Keyboard.release(HID_KEYCODE); }
-  else                    { Serial.write(down ? '1' : '0'); }
+  switch (outMode) {
+    case OUT_HID:    if (down) Keyboard.press(HID_KEYCODE); else Keyboard.release(HID_KEYCODE); break;
+    case OUT_SERIAL: Serial.write(down ? '1' : '0'); break;  // SK_ASCII; SK_LINE falls back (see header)
+    default:         break;                                  // OUT_OFF: display/sidetone only
+  }
 }
 
 static void sendChar(char c) {           // decoded text to host (decode mode only)
-  if (outMode == OUT_HID) Keyboard.print(c);
-  else                    Serial.print(c);
+  switch (outMode) {
+    case OUT_HID:    Keyboard.print(c); break;
+    case OUT_SERIAL: Serial.print(c);   break;
+    default:         break;              // OUT_OFF
+  }
 }
 
 // output-key transition: drives sidetone, LED dot, and raw USB keying
@@ -286,7 +386,11 @@ void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg);
   M5Cardputer.Display.setRotation(SCREEN_ROTATION);
-  M5Cardputer.Speaker.setVolume(SPK_VOLUME);
+
+  prefs.begin("cwkeyer", false);   // RW NVS; restores mode/WPM/tone/USB
+  loadSettings();
+
+  M5Cardputer.Speaker.setVolume(spkVol);
 
   pinMode(DIT_PIN, INPUT_PULLUP);
   pinMode(DAH_PIN, INPUT_PULLUP);
@@ -306,14 +410,32 @@ void loop() {
   // ---- on-device controls ----
   if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
     for (auto c : M5Cardputer.Keyboard.keysState().word) {
-      if      (c == 'm') { resetKeying(); outMode = (outMode == OUT_HID) ? OUT_SERIAL : OUT_HID; drawScreen(); }
-      else if (c == 'd') { resetKeying(); decode = !decode; drawScreen(); }
-      else if (c == 'k') { resetKeying(); keyerMode = (KeyerMode)((keyerMode + 1) & 3); drawScreen(); }
-      else if (c == 's') { sidetone = !sidetone; if (!sidetone) M5Cardputer.Speaker.stop(); drawScreen(); }
-      else if (c == '[') { if (wpm > 5)  { wpm--; ditMs = 1200.0f / wpm; drawScreen(); } }
-      else if (c == ']') { if (wpm < 40) { wpm++; ditMs = 1200.0f / wpm; drawScreen(); } }
+      if (showHelp) {                        // help is a modal, paged overlay
+        if      (c == ',')             { if (helpPage > 0)                { helpPage--; drawHelp(); } }
+        else if (c == '/')             { if (helpPage < NUM_HELP_PAGES-1) { helpPage++; drawHelp(); } }
+        else if (c == '`' || c == 'h') { showHelp = false; drawScreen(); }
+        continue;
+      }
+      if      (c == 'u') { resetKeying(); outMode = (OutMode)((outMode + 1) % 3); saveSettings(); drawScreen(); }
+      else if (c == 'r') { resetKeying(); decode = !decode; saveSettings(); drawScreen(); }
+      else if (c == 'k') { resetKeying(); keyerMode = (KeyerMode)((keyerMode + 1) & 3); saveSettings(); drawScreen(); }
+      else if (c == 's') { sidetone = !sidetone; if (!sidetone) M5Cardputer.Speaker.stop(); saveSettings(); drawScreen(); }
+      else if (c == '[') { if (wpm > 5)  { wpm--; ditMs = 1200.0f / wpm; saveSettings(); drawScreen(); } }
+      else if (c == ']') { if (wpm < 40) { wpm++; ditMs = 1200.0f / wpm; saveSettings(); drawScreen(); } }
+      else if (c == '-') { toneHz -= 50; if (toneHz < 200)  toneHz = 200;
+                           if (keyDown && sidetone) M5Cardputer.Speaker.tone(toneHz); saveSettings(); drawScreen(); }
+      else if (c == '=') { toneHz += 50; if (toneHz > 1200) toneHz = 1200;
+                           if (keyDown && sidetone) M5Cardputer.Speaker.tone(toneHz); saveSettings(); drawScreen(); }
+      else if (c == ',') { spkVol = (spkVol >= 16) ? spkVol - 16 : 0;   M5Cardputer.Speaker.setVolume(spkVol);
+                           if (keyDown && sidetone) M5Cardputer.Speaker.tone(toneHz); saveSettings(); drawScreen(); }
+      else if (c == '.') { spkVol = (spkVol <= 239) ? spkVol + 16 : 255; M5Cardputer.Speaker.setVolume(spkVol);
+                           if (keyDown && sidetone) M5Cardputer.Speaker.tone(toneHz); saveSettings(); drawScreen(); }
+      else if (c == 'y') { serKey = (serKey == SK_ASCII) ? SK_LINE : SK_ASCII; saveSettings(); drawScreen(); }
+      else if (c == 'h') { showHelp = true; helpPage = 0; resetKeying(); drawHelp(); }
     }
   }
+
+  if (showHelp) return;    // pause the keyer while the help overlay is up
 
   uint32_t now = micros();
   if (keyerMode == K_STRAIGHT) straightUpdate(now);
