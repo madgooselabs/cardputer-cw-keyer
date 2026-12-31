@@ -50,7 +50,7 @@ which matches M5's "board manager ≥ 3.2.2" for the ADV's TCA8418 keyboard).
 
 | Key | Action |
 |-----|--------|
-| `u` | output: HID keyboard → Serial (CDC) → off |
+| `u` | output: HID keyboard → Serial (CDC) → off → WinKeyer |
 | `r` | send: raw keying ↔ decoded text |
 | `k` | keyer: straight → paddle → iambic-A → iambic-B |
 | `s` | sidetone on / off |
@@ -105,8 +105,13 @@ Live feedback no matter which output/format is selected:
     DTR/RTS pins drive the S3's reset/boot. This option falls back to the `1`/`0`
     bytes; true line keying would need a custom TinyUSB CDC build.
 - Serial + decoded — prints decoded ASCII over the CDC port.
-- off — the `u` cycle has a third stop that sends nothing over USB; the display
-  and sidetone still work (local practice without touching the host).
+- off — a stop in the `u` cycle that sends nothing over USB; the display and
+  sidetone still work (local practice without touching the host).
+- WinKeyer — presents to the host as a K1EL WinKeyer (reports v3.1), so CW
+  logging/contest software (N1MM, fldigi, K1EL's own WK3demo) drives it over the
+  CDC port: text the host sends is keyed as CW on the sidetone, and characters
+  you send on the paddle are echoed back to the host. Status shows `USB WK`.
+  **Keys the sidetone only today — see To-do.**
 
 ## Decoder notes
 
@@ -115,6 +120,14 @@ your dits, so your fist doesn't have to be metronomic. Dit/dah split at 2 units,
 letter gap at ~2 units, word gap at ~5. In the keyer modes timing is generated
 from WPM and the element fed to the decoder is already known, so the decode is
 exact. Unknown patterns print `*`.
+
+## To-do
+
+- **Rig keying.** WinKeyer mode (and the keyer in general) drives the sidetone
+  but has no output to a transmitter's key line, so it can't put CW on the air
+  yet. An opto-isolated key output (a GPIO → opto → the rig's KEY jack) would
+  make it a real on-air keyer and light up the WinKeyer PTT/tune commands, which
+  are parsed but idle until then. Left for later — contributions welcome.
 
 ## Layout
 

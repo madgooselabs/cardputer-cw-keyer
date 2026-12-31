@@ -19,7 +19,7 @@
  * plays a sidetone -- all independent of the USB output/format selected.
  *
  * On-device controls (Cardputer keyboard; shared scheme with the Zero port):
- *   u        output : HID keyboard -> Serial (CDC) -> off
+ *   u        output : HID keyboard -> Serial (CDC) -> off -> WinKeyer
  *   r        send   : RAW keying     <->  decoded text
  *   k        keyer  : straight -> paddle -> iambic-A -> iambic-B
  *   s        sidetone on / off
@@ -44,6 +44,7 @@
 #include <USBHIDKeyboard.h>
 #include <Preferences.h>
 #include <string.h>
+#include "winkeyer.h"
 
 // ------------------------- user config -------------------------
 static const int      DIT_PIN     = 2;     // Grove G2 (Yellow) -- dit paddle / straight key
@@ -58,9 +59,12 @@ static int            wpm         = 15;     // 1 dit = 1200/wpm ms
 USBHIDKeyboard Keyboard;
 Preferences    prefs;                       // NVS-backed settings store
 
-enum OutMode  { OUT_HID, OUT_SERIAL, OUT_OFF };
+// OUT_WINKEYER appended (not inserted) so existing NVS "out" values are stable.
+enum OutMode  { OUT_HID, OUT_SERIAL, OUT_OFF, OUT_WINKEYER };
 enum KeyerMode { K_STRAIGHT, K_PADDLE, K_IAMBIC_A, K_IAMBIC_B };
 enum SerKey   { SK_ASCII, SK_LINE };        // serial raw-keying signalling method
+
+static winkeyer::Keyer wk;                  // WinKeyer host-mode engine (OUT_WINKEYER)
 
 static OutMode   outMode   = OUT_HID;
 static KeyerMode keyerMode = K_STRAIGHT;
@@ -132,7 +136,8 @@ static const char* keyerName() {
 }
 
 static const char* outName() {
-  switch (outMode) { case OUT_HID: return "HID"; case OUT_SERIAL: return "SER"; default: return "OFF"; }
+  switch (outMode) { case OUT_HID: return "HID"; case OUT_SERIAL: return "SER";
+                     case OUT_WINKEYER: return "WK"; default: return "OFF"; }
 }
 static const char* serKeyName() { return serKey == SK_ASCII ? "1/0" : "line"; }
 
@@ -162,7 +167,7 @@ static void loadSettings() {
   // clamp, in case an older/garbage NVS value is read back
   if (wpm < 5) wpm = 5; if (wpm > 40) wpm = 40;
   if (keyerMode > K_IAMBIC_B) keyerMode = K_STRAIGHT;
-  if (outMode   > OUT_OFF)    outMode   = OUT_HID;
+  if (outMode   > OUT_WINKEYER) outMode  = OUT_HID;
   if (toneHz < 200) toneHz = 200; if (toneHz > 1200) toneHz = 1200;
   if (serKey > SK_LINE) serKey = SK_ASCII;
 }
@@ -202,6 +207,7 @@ static void drawScreen() {
   else          d.print("muted");
   d.setCursor(150, Y_STAT2);
   if (outMode == OUT_OFF)                    d.print("USB off");
+  else if (outMode == OUT_WINKEYER)          d.print("USB WK");
   else if (outMode == OUT_SERIAL && !decode) d.printf("SER raw %s", serKeyName());
   else                                       d.printf("%s %s", outName(), decode ? "dec" : "raw");
   // footer
@@ -253,6 +259,11 @@ static void sideTone(bool on) {
   else                M5Cardputer.Speaker.stop();
 }
 
+// WinKeyer engine hooks: byte -> host CDC, keyed output -> local sidetone + dot.
+static void wkTx  (void*, uint8_t b)   { Serial.write(b); }
+static void wkKey (void*, bool down)   { sideTone(down); drawKeyDot(down); }
+static void wkTone(void*, uint16_t hz) { toneHz = hz; }
+
 // --------------------------- USB output --------------------------
 static void emitRaw(bool down) {
   switch (outMode) {
@@ -262,11 +273,12 @@ static void emitRaw(bool down) {
   }
 }
 
-static void sendChar(char c) {           // decoded text to host (decode mode only)
+static void sendChar(char c) {           // decoded text to host (decode / WinKeyer)
   switch (outMode) {
-    case OUT_HID:    Keyboard.print(c); break;
-    case OUT_SERIAL: Serial.print(c);   break;
-    default:         break;              // OUT_OFF
+    case OUT_HID:      Keyboard.print(c);         break;
+    case OUT_SERIAL:   Serial.print(c);           break;
+    case OUT_WINKEYER: wk.report_paddle_char(c);  break;  // echo as WK paddle text
+    default:           break;                             // OUT_OFF
   }
 }
 
@@ -369,14 +381,14 @@ static void gapUpdate() {
     sym[symLen] = 0;
     char ch = decodeMorse(sym);
     pushChar(ch);
-    if (decode) sendChar(ch);
+    if (decode || outMode == OUT_WINKEYER) sendChar(ch);
     symLen = 0;
     letterPending = false;
     drawElements();
   }
   if (wordPending && !letterPending && gapMs > ditMs * 5.0f) { // ~word gap
     pushChar(' ');
-    if (decode) sendChar(' ');
+    if (decode || outMode == OUT_WINKEYER) sendChar(' ');
     wordPending = false;
   }
 }
@@ -398,8 +410,17 @@ void setup() {
 
   Keyboard.begin();
   Serial.begin(115200);
+  // A host opening the CDC port toggles DTR/RTS, which the S3's USB stack treats
+  // as the auto-programming reset (reboot into the bootloader -> re-enumerate).
+  // WinKeyer hosts and serial terminals do this on Open, so disable it.
+  Serial.enableReboot(false);
   USB.begin();
   Serial.println("CW-USB ready");
+
+  // WinKeyer host-mode engine: byte I/O over the CDC, keyed output to sidetone.
+  static winkeyer::Host wkHost;
+  wkHost.tx = wkTx; wkHost.key = wkKey; wkHost.tone = wkTone; wkHost.ctx = nullptr;
+  wk.begin(wkHost);
 
   drawScreen();
 }
@@ -416,7 +437,9 @@ void loop() {
         else if (c == '`' || c == 'h') { showHelp = false; drawScreen(); }
         continue;
       }
-      if      (c == 'u') { resetKeying(); outMode = (OutMode)((outMode + 1) % 3); saveSettings(); drawScreen(); }
+      if      (c == 'u') { resetKeying(); outMode = (OutMode)((outMode + 1) % 4);
+                           if (outMode == OUT_WINKEYER) while (Serial.available() > 0) Serial.read(); // drop stale RX
+                           saveSettings(); drawScreen(); }
       else if (c == 'r') { resetKeying(); decode = !decode; saveSettings(); drawScreen(); }
       else if (c == 'k') { resetKeying(); keyerMode = (KeyerMode)((keyerMode + 1) & 3); saveSettings(); drawScreen(); }
       else if (c == 's') { sidetone = !sidetone; if (!sidetone) M5Cardputer.Speaker.stop(); saveSettings(); drawScreen(); }
@@ -436,6 +459,14 @@ void loop() {
   }
 
   if (showHelp) return;    // pause the keyer while the help overlay is up
+
+  // WinKeyer host-mode: drain CDC RX into the engine and advance its sender.
+  if (outMode == OUT_WINKEYER) {
+    bool rx = false;
+    while (Serial.available() > 0) { wk.feed((uint8_t)Serial.read()); rx = true; }
+    wk.tick(millis());
+    if (rx) Serial.flush();   // push the reply (version/echo/status) out now
+  }
 
   uint32_t now = micros();
   if (keyerMode == K_STRAIGHT) straightUpdate(now);
